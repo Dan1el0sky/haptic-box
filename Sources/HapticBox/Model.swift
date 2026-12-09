@@ -6,6 +6,7 @@ enum Style: String, CaseIterable, Identifiable {
     case clicks = "Clicks"
     case gated = "Buzz pulses"
     case steady = "Steady buzz"
+    case mix = "Mix (buzz + pulses)"
     case rhythm = "Rhythm only"
     var id: String { rawValue }
 }
@@ -36,6 +37,8 @@ final class Model: ObservableObject {
     private var baseline: Float = 0
     /// Measured pitch of the steady buzz at each sharpness (the phone's real pitch range on this box).
     private var curve: [(sharp: Double, hz: Double)] = []
+    /// Lowest steady-buzz pitch that is still loud and clean. Below it, notes switch to pulses.
+    private var goodHz: Double = 0
 
     var calibrated: Bool { !results.isEmpty }
 
@@ -45,7 +48,7 @@ final class Model: ObservableObject {
         switch style {
         case .clicks: return HapticPlayer.pulseTrain(rate: param, duration: duration, offset: offset)
         case .gated:  return HapticPlayer.gatedTrain(rate: param, duration: duration, offset: offset)
-        case .steady: return [HapticPlayer.buzz(at: offset, duration: duration, sharpness: Float(param))]
+        case .steady, .mix: return [HapticPlayer.buzz(at: offset, duration: duration, sharpness: Float(param))]
         case .rhythm: return [HapticPlayer.tap(at: offset, sharpness: Float(param))]
         }
     }
@@ -139,6 +142,10 @@ final class Model: ObservableObject {
             pts.append((r.param, hz))
         }
         curve = pts
+        let steady = results.filter { $0.style == .steady }
+        let top = steady.map(\.score).max() ?? 0
+        let good = pts.first { p in steady.first { $0.param == p.sharp }.map { $0.score >= 0.6 * top } ?? false }
+        goodHz = good?.hz ?? pts.first?.hz ?? 0
     }
 
     /// Sharpness that makes the steady buzz sound at `hz`, by interpolating the measured curve.
@@ -171,8 +178,8 @@ final class Model: ObservableObject {
     private func chooseBest() {
         buildCurve()
         if curve.count >= 4 {
-            style = .steady
-            status = "Steady buzz has real pitch on this box: \(Int(curve.first!.hz))–\(Int(curve.last!.hz)) Hz. Ready."
+            style = .mix
+            status = "Buzz has real pitch here (\(Int(curve.first!.hz))–\(Int(curve.last!.hz)) Hz, clean above \(Int(goodHz)) Hz). Notes below that use pulses."
             return
         }
         let usable: [Style] = [.clicks, .gated, .steady]
@@ -219,6 +226,7 @@ final class Model: ObservableObject {
                 let frac = highN == lowN ? 0.5 : Double(note.midi - lowN) / Double(highN - lowN)
                 var param: Double
                 var targetHz: Double? = nil
+                var used = chosen
                 switch chosen {
                 case .clicks, .gated:
                     param = lo * pow(hi / lo, frac)
@@ -228,11 +236,24 @@ final class Model: ObservableObject {
                     param = m.0
                     targetHz = m.1
                     evs += events(style: .steady, param: param, duration: dur * 0.9, offset: t)
+                case .mix:
+                    let m = steadyParam(midi: note.midi, low: lowN, high: highN)
+                    targetHz = m.1
+                    if let hz = m.1, hz < goodHz, let fmin = curve.first?.hz {
+                        // Weak, rough buzz range: use short buzz pulses (30-50/sec) instead.
+                        param = 30 + 20 * (hz - fmin) / max(goodHz - fmin, 1)
+                        used = .gated
+                        evs += events(style: .gated, param: param, duration: dur * 0.85, offset: t)
+                    } else {
+                        param = m.0
+                        used = .steady
+                        evs += events(style: .steady, param: param, duration: dur * 0.9, offset: t)
+                    }
                 case .rhythm:
                     param = 0.3 + 0.7 * frac
                     evs += events(style: .rhythm, param: param, duration: dur, offset: t)
                 }
-                segments.append(Segment(label: "midi \(note.midi)" + (targetHz.map { " target \(Int($0))Hz" } ?? ""), style: chosen.rawValue, param: param, start: base + t, end: base + t + dur, rms: nil, pitchHz: nil))
+                segments.append(Segment(label: "midi \(note.midi)" + (targetHz.map { " target \(Int($0))Hz" } ?? ""), style: used.rawValue, param: param, start: base + t, end: base + t + dur, rms: nil, pitchHz: nil))
                 t += dur
             }
             status = "Playing \(song.title)"

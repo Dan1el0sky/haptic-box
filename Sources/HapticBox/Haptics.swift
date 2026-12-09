@@ -42,4 +42,21 @@ final class HapticPlayer {
         while t < duration { events.append(tap(at: offset + t, sharpness: sharpness)); t += 1.0 / rate }
         return events
     }
+
+    /// A continuous buzz. Pitch can't be set, but sharpness changes how it feels and sounds.
+    static func buzz(at t: Double, duration: Double, intensity: Float = 1, sharpness: Float = 0.5) -> CHHapticEvent {
+        CHHapticEvent(eventType: .hapticContinuous,
+                      parameters: [CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+                                   CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness)],
+                      relativeTime: t, duration: duration)
+    }
+
+    /// Short buzzes back to back at `rate` per second (more energy than clicks).
+    static func gatedTrain(rate: Double, duration: Double, offset: Double = 0, sharpness: Float = 0.5) -> [CHHapticEvent] {
+        var events: [CHHapticEvent] = []
+        let period = 1.0 / rate
+        var t = 0.0
+        while t < duration { events.append(buzz(at: offset + t, duration: period * 0.6, sharpness: sharpness)); t += period }
+        return events
+    }
 }

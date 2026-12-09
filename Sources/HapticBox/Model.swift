@@ -1,96 +1,202 @@
-import CoreHaptics
 import SwiftUI
+import CoreHaptics
+import UIKit
 
-struct RateResult: Identifiable { let id = UUID(); let rate: Double; let score: Float; let pitch: Double? }
+enum Style: String, CaseIterable, Identifiable {
+    case clicks = "Clicks"
+    case gated = "Buzz pulses"
+    case steady = "Steady buzz"
+    case rhythm = "Rhythm only"
+    var id: String { rawValue }
+}
+
+struct TestResult: Identifiable {
+    let id = UUID()
+    let style: Style
+    let param: Double
+    let score: Float
+    let pitch: Double?
+}
 
 @MainActor
 final class Model: ObservableObject {
     @Published var status = "Put the phone on the box, then tap Calibrate."
-    @Published var results: [RateResult] = []
+    @Published var results: [TestResult] = []
     @Published var busy = false
     @Published var playing = false
-    @Published var rhythmOnly = false
+    @Published var style: Style = .gated { didSet { refreshRange() } }
     @Published var lo = 30.0
     @Published var hi = 70.0
+    @Published var shareItem: ShareItem?
+    @Published var lastExport: URL?
 
     private let haptics = HapticPlayer()
     private let listener = Listener()
     private var playTask: Task<Void, Never>?
+    private var baseline: Float = 0
 
     var calibrated: Bool { !results.isEmpty }
+
+    // MARK: Events
+
+    private func events(style: Style, param: Double, duration: Double, offset: Double = 0) -> [CHHapticEvent] {
+        switch style {
+        case .clicks: return HapticPlayer.pulseTrain(rate: param, duration: duration, offset: offset)
+        case .gated:  return HapticPlayer.gatedTrain(rate: param, duration: duration, offset: offset)
+        case .steady: return [HapticPlayer.buzz(at: offset, duration: duration, sharpness: Float(param))]
+        case .rhythm: return [HapticPlayer.tap(at: offset, sharpness: Float(param))]
+        }
+    }
+
+    // MARK: Recording and export
+
+    private func prepare() async -> Bool {
+        guard haptics.supported else { status = "This device has no haptic engine (need iPhone 8 or newer)."; return false }
+        guard await listener.requestPermission() else { status = "Microphone permission denied."; return false }
+        do { try listener.start(); try haptics.start(); return true }
+        catch { status = "Error: \(error.localizedDescription)"; return false }
+    }
+
+    private func beginRecording(_ name: String) -> URL? {
+        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("HapticBox-\(name)-\(f.string(from: Date()))")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try listener.startRecording(to: dir.appendingPathComponent("recording.wav"))
+            return dir
+        } catch { status = "Could not start recording: \(error.localizedDescription)"; return nil }
+    }
+
+    private func finishExport(dir: URL?, kind: String, song: String?, segments: [Segment]) {
+        listener.stopRecording()
+        guard let dir else { return }
+        do {
+            let report = Report(
+                kind: kind, song: song, created: ISO8601DateFormatter().string(from: Date()),
+                device: UIDevice.current.model, osVersion: UIDevice.current.systemVersion,
+                sampleRate: listener.sampleRate, style: style.rawValue, lo: lo, hi: hi, baselineRms: baseline,
+                explanation: "Segment start/end are seconds from the start of recording.wav. For calibration, rms and pitchHz were measured 0.25-0.65 s after each start. param is taps or buzz pulses per second for clicks/gated, or sharpness 0-1 for steady buzz. For songs, label is the MIDI note and param the rate or sharpness used.",
+                segments: segments)
+            let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try enc.encode(report).write(to: dir.appendingPathComponent("labels.json"))
+            let zip = try Exporter.zip(folder: dir)
+            lastExport = zip
+            shareItem = ShareItem(url: zip)
+        } catch { status = "Export failed: \(error.localizedDescription)" }
+    }
+
+    // MARK: Calibration
 
     func calibrate() {
         guard !busy else { return }
         busy = true; results = []
         Task {
             defer { busy = false }
+            guard await prepare() else { return }
+            let dir = beginRecording("calibration")
+            var segments: [Segment] = []
             do {
-                guard haptics.supported else { status = "This device has no haptic engine (need iPhone 8 or newer)."; return }
-                guard await listener.requestPermission() else { status = "Microphone permission denied."; return }
-                try listener.start()
-                try haptics.start()
                 status = "Listening to the room... keep quiet."
-                let base = await listener.measure(seconds: 0.6).rms
+                let t = listener.clock
+                baseline = await listener.measure(seconds: 0.6).rms
+                segments.append(Segment(label: "baseline silence", style: "none", param: 0, start: t, end: listener.clock, rms: baseline, pitchHz: nil))
 
-                var out: [RateResult] = []
-                for rate in stride(from: 10.0, through: 100.0, by: 5.0) {
-                    status = "Testing \(Int(rate)) taps/sec"
-                    try haptics.play(HapticPlayer.pulseTrain(rate: rate, duration: 0.8))
+                var tests: [(Style, Double)] = []
+                for r in stride(from: 10.0, through: 100.0, by: 10.0) { tests.append((.clicks, r)) }
+                for r in stride(from: 10.0, through: 100.0, by: 10.0) { tests.append((.gated, r)) }
+                for s in [0.0, 0.25, 0.5, 0.75, 1.0] { tests.append((.steady, s)) }
+
+                var out: [TestResult] = []
+                for (i, test) in tests.enumerated() {
+                    let (st, p) = test
+                    status = "Test \(i + 1)/\(tests.count): \(st.rawValue) \(st == .steady ? "sharpness \(p)" : "\(Int(p))/sec")"
+                    let start = listener.clock
+                    try haptics.play(events(style: st, param: p, duration: 0.8))
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     let m = await listener.measure(seconds: 0.4)
                     try? await Task.sleep(nanoseconds: 300_000_000)
-                    out.append(RateResult(rate: rate, score: max(0, m.rms - base), pitch: m.pitch))
+                    segments.append(Segment(label: "\(st.rawValue) \(p)", style: st.rawValue, param: p, start: start, end: start + 0.8, rms: m.rms, pitchHz: m.pitch))
+                    out.append(TestResult(style: st, param: p, score: max(0, m.rms - baseline), pitch: m.pitch))
                     results = out
                 }
-                listener.stop()
-                pickRange(out)
-            } catch { status = "Error: \(error.localizedDescription)" }
+                chooseBest()
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                finishExport(dir: dir, kind: "calibration", song: nil, segments: segments)
+            } catch {
+                listener.stopRecording()
+                status = "Error: \(error.localizedDescription)"
+            }
         }
     }
 
-    private func pickRange(_ r: [RateResult]) {
-        let maxScore = r.map(\.score).max() ?? 0
-        guard maxScore > 0.0005 else {
-            rhythmOnly = true; status = "The mic barely heard anything. Songs will play as rhythm."; return
-        }
+    private func chooseBest() {
+        let usable: [Style] = [.clicks, .gated, .steady]
+        let best = usable.map { s in (s, results.filter { $0.style == s }.map(\.score).max() ?? 0) }.max { $0.1 < $1.1 }
+        guard let best, best.1 > 0.0005 else { style = .rhythm; status = "The mic barely heard anything. Songs will play as rhythm."; return }
+        style = best.0
+        status = "Best sounding: \(style.rawValue). You can switch style below."
+    }
+
+    func refreshRange() {
+        guard style == .clicks || style == .gated else { return }
+        let r = results.filter { $0.style == style }
+        guard let maxScore = r.map(\.score).max(), maxScore > 0.0005 else { return }
         let good = r.map { $0.score >= maxScore * 0.5 }
         var bestStart = 0, bestLen = 0, i = 0
         while i < good.count {
             if good[i] { var j = i; while j < good.count && good[j] { j += 1 }
                 if j - i > bestLen { bestLen = j - i; bestStart = i }; i = j } else { i += 1 }
         }
-        lo = r[bestStart].rate; hi = r[bestStart + bestLen - 1].rate
-        rhythmOnly = bestLen < 3
-        status = rhythmOnly ? "Only a narrow range worked, so songs will play as rhythm."
-                            : "Calibrated: using \(Int(lo))–\(Int(hi)) taps/sec."
+        guard bestLen > 0 else { return }
+        lo = r[bestStart].param
+        hi = r[bestStart + bestLen - 1].param
+        if hi <= lo { hi = lo + 10 }
     }
+
+    // MARK: Songs
 
     func play(_ song: Song) {
         stop()
         playing = true
+        let chosen = style
         playTask = Task {
+            let micOK = await prepare()
+            let dir = micOK ? beginRecording("song") : nil
+            var segments: [Segment] = []
+            var evs: [CHHapticEvent] = []
+            let beat = 60.0 / song.bpm
+            let lowN = song.notes.map(\.midi).min() ?? 60
+            let highN = song.notes.map(\.midi).max() ?? 72
+            var t = 0.0
+            let base = micOK ? listener.clock : 0
+            for note in song.notes {
+                let dur = note.beats * beat
+                let frac = highN == lowN ? 0.5 : Double(note.midi - lowN) / Double(highN - lowN)
+                var param: Double
+                switch chosen {
+                case .clicks, .gated:
+                    param = lo * pow(hi / lo, frac)
+                    evs += events(style: chosen, param: param, duration: dur * 0.85, offset: t)
+                case .steady:
+                    param = 0.1 + 0.9 * frac
+                    evs += events(style: .steady, param: param, duration: dur * 0.9, offset: t)
+                case .rhythm:
+                    param = 0.3 + 0.7 * frac
+                    evs += events(style: .rhythm, param: param, duration: dur, offset: t)
+                }
+                segments.append(Segment(label: "midi \(note.midi)", style: chosen.rawValue, param: param, start: base + t, end: base + t + dur, rms: nil, pitchHz: nil))
+                t += dur
+            }
+            status = "Playing \(song.title)"
             do {
                 try haptics.start()
-                let beat = 60.0 / song.bpm
-                let lowN = song.notes.map(\.midi).min() ?? 60
-                let highN = song.notes.map(\.midi).max() ?? 72
-                var events: [CHHapticEvent] = []
-                var t = 0.0
-                for note in song.notes {
-                    let dur = note.beats * beat
-                    let frac = highN == lowN ? 0.5 : Double(note.midi - lowN) / Double(highN - lowN)
-                    if rhythmOnly {
-                        events.append(HapticPlayer.tap(at: t, sharpness: Float(0.3 + 0.7 * frac)))
-                    } else {
-                        let rate = lo * pow(hi / lo, frac)   // log mapping across usable range
-                        events += HapticPlayer.pulseTrain(rate: rate, duration: dur * 0.85, offset: t)
-                    }
-                    t += dur
-                }
-                status = "Playing \(song.title)"
-                try haptics.play(events)
-                try? await Task.sleep(nanoseconds: UInt64((t + 0.3) * 1_000_000_000))
-            } catch { status = "Error: \(error.localizedDescription)" }
+                try haptics.play(evs)
+                try await Task.sleep(nanoseconds: UInt64((t + 0.6) * 1_000_000_000))
+                if micOK { finishExport(dir: dir, kind: "song", song: song.title, segments: segments) }
+                status = "Done: \(song.title)"
+            } catch is CancellationError {
+                listener.stopRecording()
+            } catch { listener.stopRecording(); status = "Error: \(error.localizedDescription)" }
             playing = false
         }
     }

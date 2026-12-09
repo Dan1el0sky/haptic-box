@@ -1,12 +1,18 @@
 import AVFoundation
 
-/// Listens through the mic and measures loudness (RMS) and a rough pitch.
+/// Listens through the mic: loudness (RMS), a rough pitch, and optional WAV recording.
 final class Listener: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let lock = NSLock()
     private var rmsValues: [Float] = []
     private var pitches: [Double] = []
     private var running = false
+    private var file: AVAudioFile?
+    private var t0: Double = 0
+    private(set) var sampleRate: Double = 0
+
+    /// Seconds since recording started (matches positions in the WAV).
+    var clock: Double { ProcessInfo.processInfo.systemUptime - t0 }
 
     func requestPermission() async -> Bool { await AVAudioApplication.requestRecordPermission() }
 
@@ -20,7 +26,8 @@ final class Listener: @unchecked Sendable {
 
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
-        let sampleRate = format.sampleRate
+        let rate = format.sampleRate
+        sampleRate = rate
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             guard let self, let data = buffer.floatChannelData?[0] else { return }
             let n = Int(buffer.frameLength)
@@ -28,10 +35,11 @@ final class Listener: @unchecked Sendable {
             var sum: Float = 0
             for s in samples { sum += s * s }
             let rms = (sum / Float(max(n, 1))).squareRoot()
-            let pitch = Listener.pitch(samples, sampleRate: sampleRate)
+            let pitch = Listener.pitch(samples, sampleRate: rate)
             self.lock.lock()
             self.rmsValues.append(rms)
             if let pitch { self.pitches.append(pitch) }
+            if let f = self.file { try? f.write(from: buffer) }
             self.lock.unlock()
         }
         engine.prepare()
@@ -45,6 +53,21 @@ final class Listener: @unchecked Sendable {
         engine.stop()
         running = false
     }
+
+    func startRecording(to url: URL) throws {
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        let f = try AVAudioFile(forWriting: url, settings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: format.sampleRate,
+            AVNumberOfChannelsKey: format.channelCount,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ], commonFormat: .pcmFormatFloat32, interleaved: false)
+        lock.lock(); file = f; t0 = ProcessInfo.processInfo.systemUptime; lock.unlock()
+    }
+
+    func stopRecording() { lock.lock(); file = nil; lock.unlock() }
 
     /// Average loudness and median pitch over the next `seconds`.
     func measure(seconds: Double) async -> (rms: Float, pitch: Double?) {

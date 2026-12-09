@@ -1,0 +1,17 @@
+name: HapticBox
+options:
+  bundleIdPrefix: com.example
+targets:
+  HapticBox:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [Sources/HapticBox]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Haptic Box
+        NSMicrophoneUsageDescription: Haptic Box listens to the box to tune itself.
+        UILaunchScreen: {}
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.example.hapticbox

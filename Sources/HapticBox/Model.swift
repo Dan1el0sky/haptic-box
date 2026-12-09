@@ -19,9 +19,11 @@ struct TestResult: Identifiable {
     let pitch: Double?
 }
 
+struct NoteViz { let midi: Int; let beats: Double; let kind: Style }
+
 @MainActor
 final class Model: ObservableObject {
-    @Published var status = "Put the phone on the box, then tap Calibrate."
+    @Published var status = "Put the phone on the box, then calibrate"
     @Published var results: [TestResult] = []
     @Published var busy = false
     @Published var playing = false
@@ -30,6 +32,9 @@ final class Model: ObservableObject {
     @Published var hi = 70.0
     @Published var shareItem: ShareItem?
     @Published var lastExport: URL?
+    @Published var noteStrip: [NoteViz] = []
+    @Published var currentNote = -1
+    @Published var nowTitle: String?
 
     private let haptics = HapticPlayer()
     private let listener = Listener()
@@ -38,7 +43,7 @@ final class Model: ObservableObject {
     /// Measured pitch of the steady buzz at each sharpness (the phone's real pitch range on this box).
     private var curve: [(sharp: Double, hz: Double)] = []
     /// Lowest steady-buzz pitch that is still loud and clean. Below it, notes switch to pulses.
-    private var goodHz: Double = 0
+    @Published private(set) var goodHz: Double = 0
 
     var calibrated: Bool { !results.isEmpty }
 
@@ -56,8 +61,8 @@ final class Model: ObservableObject {
     // MARK: Recording and export
 
     private func prepare() async -> Bool {
-        guard haptics.supported else { status = "This device has no haptic engine (need iPhone 8 or newer)."; return false }
-        guard await listener.requestPermission() else { status = "Microphone permission denied."; return false }
+        guard haptics.supported else { status = "This device has no haptic engine (need iPhone 8 or newer)"; return false }
+        guard await listener.requestPermission() else { status = "Microphone permission denied"; return false }
         do { try listener.start(); try haptics.start(); return true }
         catch { status = "Error: \(error.localizedDescription)"; return false }
     }
@@ -101,7 +106,7 @@ final class Model: ObservableObject {
             let dir = beginRecording("calibration")
             var segments: [Segment] = []
             do {
-                status = "Listening to the room... keep quiet."
+                status = "Listening to the room... keep quiet"
                 let t = listener.clock
                 baseline = await listener.measure(seconds: 0.6).rms
                 segments.append(Segment(label: "baseline silence", style: "none", param: 0, start: t, end: listener.clock, rms: baseline, pitchHz: nil))
@@ -179,12 +184,12 @@ final class Model: ObservableObject {
         buildCurve()
         if curve.count >= 4 {
             style = .mix
-            status = "Buzz has real pitch here (\(Int(curve.first!.hz))–\(Int(curve.last!.hz)) Hz, clean above \(Int(goodHz)) Hz). Notes below that use pulses."
+            status = "Tuned to your box. Buzz covers \(Int(curve.first!.hz))–\(Int(curve.last!.hz)) Hz, clean above \(Int(goodHz)) Hz"
             return
         }
         let usable: [Style] = [.clicks, .gated, .steady]
         let best = usable.map { s in (s, results.filter { $0.style == s }.map(\.score).max() ?? 0) }.max { $0.1 < $1.1 }
-        guard let best, best.1 > 0.0005 else { style = .rhythm; status = "The mic barely heard anything. Songs will play as rhythm."; return }
+        guard let best, best.1 > 0.0005 else { style = .rhythm; status = "The mic barely heard anything. Songs will play as rhythm"; return }
         style = best.0
         status = "Best sounding: \(style.rawValue). You can switch style below."
     }
@@ -221,6 +226,7 @@ final class Model: ObservableObject {
             let highN = song.notes.map(\.midi).max() ?? 72
             var t = 0.0
             let base = micOK ? listener.clock : 0
+            var viz: [NoteViz] = []
             for note in song.notes {
                 let dur = note.beats * beat
                 let frac = highN == lowN ? 0.5 : Double(note.midi - lowN) / Double(highN - lowN)
@@ -253,22 +259,32 @@ final class Model: ObservableObject {
                     param = 0.3 + 0.7 * frac
                     evs += events(style: .rhythm, param: param, duration: dur, offset: t)
                 }
+                viz.append(NoteViz(midi: note.midi, beats: note.beats, kind: used))
                 segments.append(Segment(label: "midi \(note.midi)" + (targetHz.map { " target \(Int($0))Hz" } ?? ""), style: used.rawValue, param: param, start: base + t, end: base + t + dur, rms: nil, pitchHz: nil))
                 t += dur
             }
+            noteStrip = viz; nowTitle = song.title; currentNote = -1
             status = "Playing \(song.title)"
             do {
                 try haptics.start()
                 try haptics.play(evs)
-                try await Task.sleep(nanoseconds: UInt64((t + 0.6) * 1_000_000_000))
+                for (i, note) in song.notes.enumerated() {
+                    currentNote = i
+                    try await Task.sleep(nanoseconds: UInt64(note.beats * beat * 1_000_000_000))
+                }
+                currentNote = -1
+                try await Task.sleep(nanoseconds: 600_000_000)
                 if micOK { finishExport(dir: dir, kind: "song", song: song.title, segments: segments) }
                 status = "Done: \(song.title)"
             } catch is CancellationError {
                 listener.stopRecording()
             } catch { listener.stopRecording(); status = "Error: \(error.localizedDescription)" }
             playing = false
+            clearNow()
         }
     }
 
-    func stop() { playTask?.cancel(); haptics.stop(); playing = false }
+    private func clearNow() { noteStrip = []; currentNote = -1; nowTitle = nil }
+
+    func stop() { playTask?.cancel(); haptics.stop(); playing = false; clearNow() }
 }

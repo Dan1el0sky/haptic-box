@@ -34,6 +34,8 @@ final class Model: ObservableObject {
     private let listener = Listener()
     private var playTask: Task<Void, Never>?
     private var baseline: Float = 0
+    /// Measured pitch of the steady buzz at each sharpness (the phone's real pitch range on this box).
+    private var curve: [(sharp: Double, hz: Double)] = []
 
     var calibrated: Bool { !results.isEmpty }
 
@@ -102,9 +104,9 @@ final class Model: ObservableObject {
                 segments.append(Segment(label: "baseline silence", style: "none", param: 0, start: t, end: listener.clock, rms: baseline, pitchHz: nil))
 
                 var tests: [(Style, Double)] = []
-                for r in stride(from: 10.0, through: 100.0, by: 10.0) { tests.append((.clicks, r)) }
-                for r in stride(from: 10.0, through: 100.0, by: 10.0) { tests.append((.gated, r)) }
-                for s in [0.0, 0.25, 0.5, 0.75, 1.0] { tests.append((.steady, s)) }
+                for r in stride(from: 20.0, through: 100.0, by: 20.0) { tests.append((.clicks, r)) }
+                for r in stride(from: 20.0, through: 100.0, by: 20.0) { tests.append((.gated, r)) }
+                for i in 0...10 { tests.append((.steady, Double(i) / 10.0)) }
 
                 var out: [TestResult] = []
                 for (i, test) in tests.enumerated() {
@@ -129,7 +131,50 @@ final class Model: ObservableObject {
         }
     }
 
+    private func buildCurve() {
+        var pts: [(sharp: Double, hz: Double)] = []
+        for r in results where r.style == .steady {
+            guard let hz = r.pitch, hz > 40, hz < 400, r.score > 0.0005 else { continue }
+            if let last = pts.last, hz <= last.hz { continue }   // keep it strictly rising
+            pts.append((r.param, hz))
+        }
+        curve = pts
+    }
+
+    /// Sharpness that makes the steady buzz sound at `hz`, by interpolating the measured curve.
+    private func sharpness(forHz hz: Double) -> Double {
+        guard let first = curve.first, let last = curve.last else { return 0.5 }
+        if hz <= first.hz { return first.sharp }
+        if hz >= last.hz { return last.sharp }
+        for i in 1..<curve.count where hz <= curve[i].hz {
+            let a = curve[i - 1], b = curve[i]
+            let f = log(hz / a.hz) / log(b.hz / a.hz)
+            return a.sharp + f * (b.sharp - a.sharp)
+        }
+        return last.sharp
+    }
+
+    /// Maps a song note to (sharpness, target Hz) so the melody keeps its real intervals.
+    private func steadyParam(midi: Int, low: Int, high: Int) -> (Double, Double?) {
+        guard curve.count >= 3, let fmin = curve.first?.hz, let fmax = curve.last?.hz else {
+            let frac = high == low ? 0.5 : Double(midi - low) / Double(high - low)
+            return (0.1 + 0.9 * frac, nil)
+        }
+        let avail = 12 * log2(fmax / fmin)                 // semitones the phone can reach
+        let span = Double(max(high - low, 1))
+        let scale = min(1.0, avail / span)                 // squeeze only if the song is too wide
+        let f0 = fmax / pow(2, span * scale / 12)          // put the top note at the loudest pitch
+        let hz = f0 * pow(2, Double(midi - low) * scale / 12)
+        return (sharpness(forHz: hz), hz)
+    }
+
     private func chooseBest() {
+        buildCurve()
+        if curve.count >= 4 {
+            style = .steady
+            status = "Steady buzz has real pitch on this box: \(Int(curve.first!.hz))–\(Int(curve.last!.hz)) Hz. Ready."
+            return
+        }
         let usable: [Style] = [.clicks, .gated, .steady]
         let best = usable.map { s in (s, results.filter { $0.style == s }.map(\.score).max() ?? 0) }.max { $0.1 < $1.1 }
         guard let best, best.1 > 0.0005 else { style = .rhythm; status = "The mic barely heard anything. Songs will play as rhythm."; return }
@@ -173,18 +218,21 @@ final class Model: ObservableObject {
                 let dur = note.beats * beat
                 let frac = highN == lowN ? 0.5 : Double(note.midi - lowN) / Double(highN - lowN)
                 var param: Double
+                var targetHz: Double? = nil
                 switch chosen {
                 case .clicks, .gated:
                     param = lo * pow(hi / lo, frac)
                     evs += events(style: chosen, param: param, duration: dur * 0.85, offset: t)
                 case .steady:
-                    param = 0.1 + 0.9 * frac
+                    let m = steadyParam(midi: note.midi, low: lowN, high: highN)
+                    param = m.0
+                    targetHz = m.1
                     evs += events(style: .steady, param: param, duration: dur * 0.9, offset: t)
                 case .rhythm:
                     param = 0.3 + 0.7 * frac
                     evs += events(style: .rhythm, param: param, duration: dur, offset: t)
                 }
-                segments.append(Segment(label: "midi \(note.midi)", style: chosen.rawValue, param: param, start: base + t, end: base + t + dur, rms: nil, pitchHz: nil))
+                segments.append(Segment(label: "midi \(note.midi)" + (targetHz.map { " target \(Int($0))Hz" } ?? ""), style: chosen.rawValue, param: param, start: base + t, end: base + t + dur, rms: nil, pitchHz: nil))
                 t += dur
             }
             status = "Playing \(song.title)"
